@@ -1,0 +1,186 @@
+-- Stream Analytics Query: Medical Device Simulator
+--
+-- Each event represents one reading from one device.
+-- Classify each reading immediately rather than aggregating over a window.
+-- Store scalar fields in Azure SQL Database (dbo.PatientReadings).
+-- Use database field names in both outputs; retain ECG samples in Blob Storage.
+-- AlertStatus is the only threshold-alert field exposed by either output.
+--
+-- Thresholds are adult resting reference ranges used to exercise the
+-- simulated dashboard and alerting workflow, not clinical alarm criteria.
+--
+-- Threshold references:
+-- https://medlineplus.gov/ency/article/002341.htm
+-- https://medlineplus.gov/lab-tests/pulse-oximetry/
+--
+-- ECG waveform samples are retained. ECG is not medically interpreted;
+-- only the expected sample count, sample rate and unit are checked.
+
+WITH ClassifiedReadings AS (
+    SELECT
+        deviceId AS deviceId,
+        [timestamp] AS [timestamp],
+        System.Timestamp() AS receivedAtUtc,
+        heartRate AS heartRate,
+        bloodPressure AS bloodPressure,
+        spo2 AS spo2,
+        temperature AS temperature,
+        respiratoryRate AS respiratoryRate,
+        ecg AS ecg,
+
+        CASE
+            WHEN heartRate IS NULL THEN 'Missing'
+            WHEN heartRate < 60 THEN 'Low'
+            WHEN heartRate > 100 THEN 'High'
+            ELSE 'Normal'
+        END AS heartRateStatus,
+
+        CASE
+            WHEN bloodPressure.systolic IS NULL THEN 'Missing'
+            WHEN bloodPressure.systolic < 90 THEN 'Low'
+            WHEN bloodPressure.systolic > 120 THEN 'High'
+            ELSE 'Normal'
+        END AS systolicStatus,
+
+        CASE
+            WHEN bloodPressure.diastolic IS NULL THEN 'Missing'
+            WHEN bloodPressure.diastolic < 60 THEN 'Low'
+            WHEN bloodPressure.diastolic > 80 THEN 'High'
+            ELSE 'Normal'
+        END AS diastolicStatus,
+
+        CASE
+            WHEN spo2 IS NULL THEN 'Missing'
+            WHEN spo2 < 0 OR spo2 > 100 THEN 'Invalid'
+            WHEN spo2 < 95 THEN 'Low'
+            ELSE 'Normal'
+        END AS spo2Status,
+
+        CASE
+            WHEN temperature IS NULL THEN 'Missing'
+            WHEN temperature < 36.5 THEN 'Low'
+            WHEN temperature > 37.3 THEN 'High'
+            ELSE 'Normal'
+        END AS temperatureStatus,
+
+        CASE
+            WHEN respiratoryRate IS NULL THEN 'Missing'
+            WHEN respiratoryRate < 12 THEN 'Low'
+            WHEN respiratoryRate > 18 THEN 'High'
+            ELSE 'Normal'
+        END AS respiratoryRateStatus,
+
+        CASE
+            WHEN ecg.samples IS NULL
+                OR ecg.sampleRateHz IS NULL
+                OR ecg.unit IS NULL THEN 'Missing'
+            WHEN GetArrayLength(ecg.samples) <> 500
+                OR ecg.sampleRateHz <> 250
+                OR ecg.unit <> 'mV' THEN 'Invalid'
+            ELSE 'NotEvaluated'
+        END AS ecgStatus
+
+    FROM [devices]
+),
+AlertDetails AS (
+    SELECT
+        *,
+        CONCAT_WS('; ',
+            CASE WHEN heartRateStatus <> 'Normal'
+                THEN CONCAT('HeartRate: ', heartRateStatus) ELSE NULL END,
+            CASE WHEN systolicStatus <> 'Normal'
+                THEN CONCAT('SystolicBp: ', systolicStatus) ELSE NULL END,
+            CASE WHEN diastolicStatus <> 'Normal'
+                THEN CONCAT('DiastolicBp: ', diastolicStatus) ELSE NULL END,
+            CASE WHEN spo2Status <> 'Normal'
+                THEN CONCAT('SpO2: ', spo2Status) ELSE NULL END,
+            CASE WHEN temperatureStatus <> 'Normal'
+                THEN CONCAT('TemperatureC: ', temperatureStatus) ELSE NULL END,
+            CASE WHEN respiratoryRateStatus <> 'Normal'
+                THEN CONCAT('RespiratoryRate: ', respiratoryRateStatus) ELSE NULL END,
+            CASE WHEN ecgStatus <> 'NotEvaluated'
+                THEN CONCAT('ECG: ', ecgStatus) ELSE NULL END
+        ) AS alertDetails
+    FROM ClassifiedReadings
+),
+MappedReadings AS (
+    SELECT
+        deviceId AS DeviceId,
+        TRY_CAST([timestamp] AS datetime) AS RecordedAtUtc,
+        TRY_CAST(heartRate AS bigint) AS HeartRate,
+        TRY_CAST(bloodPressure.systolic AS bigint) AS SystolicBp,
+        TRY_CAST(bloodPressure.diastolic AS bigint) AS DiastolicBp,
+        CASE
+            WHEN spo2 >= 0 AND spo2 <= 100
+                THEN TRY_CAST(ROUND(TRY_CAST(spo2 AS float), 0) AS bigint)
+            ELSE NULL
+        END AS SpO2,
+        TRY_CAST(temperature AS float) AS TemperatureC,
+        TRY_CAST(respiratoryRate AS bigint) AS RespiratoryRate,
+        ecgStatus AS EcgStatus,
+        receivedAtUtc AS ReceivedAtUtc,
+        CASE
+            WHEN alertDetails = '' THEN 'Normal'
+            ELSE alertDetails
+        END AS AlertStatus,
+
+        -- Extra fields for the historical archive only.
+        ecg AS Ecg,
+        spo2 AS SpO2Raw,
+        [timestamp] AS OriginalTimestamp
+    FROM AlertDetails
+)
+
+-- OUTPUT 1: Azure SQL Database, dbo.PatientReadings.
+-- ReadingId is generated by SQL Database and must not be projected.
+-- Add the AlertStatus column to the destination table before starting.
+SELECT
+    DeviceId,
+    RecordedAtUtc,
+    HeartRate,
+    SystolicBp,
+    DiastolicBp,
+    SpO2,
+    TemperatureC,
+    RespiratoryRate,
+    EcgStatus,
+    ReceivedAtUtc,
+    AlertStatus
+INTO [readings]
+FROM MappedReadings
+WHERE DeviceId IS NOT NULL
+    AND LEN(DeviceId) BETWEEN 1 AND 100
+    AND RecordedAtUtc IS NOT NULL;
+
+-- OUTPUT 2: Blob Storage, historical-archive.
+-- Includes the same mapped field names and single AlertStatus, plus raw ECG,
+-- original fractional SpO2 and original device timestamp for archival use.
+-- Invalid/missing ID or timestamp events are still kept in the archive.
+SELECT *
+INTO [historical-archive]
+FROM MappedReadings;
+
+-- SQL DATABASE PREREQUISITE (run separately in Azure SQL Query Editor):
+-- ALTER TABLE dbo.PatientReadings ADD AlertStatus NVARCHAR(500) NULL;
+--
+-- STREAM ANALYTICS CONFIGURATION
+-- Input: devices (IoT Hub)
+-- Output: readings (SQL Database, dbo.PatientReadings)
+-- Output: historical-archive (Blob Storage, JSON, line separated)
+-- Create/register all selected DeviceIds in dbo.Devices before starting.
+-- Use compatibility level 1.2 and test against the actual SQL table schema.
+--
+-- Alert examples:
+-- Normal
+-- HeartRate: High
+-- SystolicBp: High; DiastolicBp: Low; SpO2: Low
+-- TemperatureC: Missing; ECG: Invalid
+--
+-- All thresholds are retained from the prior demonstration query.
+-- ECG is checked for missing/invalid waveform format, not interpreted.
+-- "Normal" means no configured demo threshold or data-quality flag fired;
+-- it does not indicate a normal clinical ECG or patient diagnosis.
+-- The existing SQL schema uses TINYINT for SpO2; classification is performed
+-- BEFORE rounding, and the archive retains the original fractional value.
+-- For consistency if decimal precision is desired, change the SQL column
+-- to DECIMAL(4,1) and replace the rounding with TRY_CAST(spo2 AS float).
