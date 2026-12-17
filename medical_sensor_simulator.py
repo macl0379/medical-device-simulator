@@ -1,6 +1,5 @@
 import argparse
 import json
-import math
 import os
 import random
 import time
@@ -11,66 +10,37 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Register these matching device IDs in Azure IoT Hub.
-# Each device has its own connection string in .env.
+# The first four IDs match the dashboard's existing dbo.Devices seed.
+# Register any additional selected devices in both IoT Hub and dbo.Devices.
+# Environment variable names are unchanged from the previous simulator.
 DEVICES = [
-    (f"device-{number:02d}", f"DEVICE_{number:02d}_CONNECTION_STRING")
+    (f"DEV-HEART-{number:03d}", f"DEVICE_{number:02d}_CONNECTION_STRING")
     for number in range(1, 11)
 ]
 
 SEND_INTERVAL = 10
-ECG_SAMPLE_RATE = 250  # Hz
-ECG_DURATION = 2  # seconds
-
-
-def create_ecg(heart_rate):
-    """Generate a synthetic ECG waveform in millivolts for demonstration."""
-    beat_interval = 60 / heart_rate
-    samples = []
-
-    # Approximate the P, Q, R, S and T waves using Gaussian pulses.
-    waves = [
-        (0.15, 0.035, 0.12),
-        (0.36, 0.012, -0.15),
-        (0.40, 0.012, 1.00),
-        (0.44, 0.014, -0.25),
-        (0.68, 0.065, 0.30),
-    ]
-
-    for index in range(ECG_SAMPLE_RATE * ECG_DURATION):
-        phase = ((index / ECG_SAMPLE_RATE) % beat_interval) / beat_interval
-        voltage = sum(
-            amplitude * math.exp(-0.5 * ((phase - center) / width) ** 2)
-            for center, width, amplitude in waves
-        )
-        voltage += random.uniform(-0.015, 0.015)
-        samples.append(round(voltage, 3))
-
-    return {
-        "sampleRateHz": ECG_SAMPLE_RATE,
-        "unit": "mV",
-        "samples": samples,
-    }
 
 
 def create_reading(device_id):
-    """Generate synthetic vital signs; not readings from a medical device."""
-    heart_rate = random.randint(55, 125)
-    systolic = random.randint(95, 155)
+    """Generate synthetic readings matching dbo.PatientReadings field names."""
+    systolic = random.randint(85, 155)
     diastolic = random.randint(55, min(95, systolic - 20))
 
     return {
-        "deviceId": device_id,
-        "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-        "heartRate": heart_rate,  # bpm
-        "bloodPressure": {
-            "systolic": systolic,  # mmHg
-            "diastolic": diastolic,  # mmHg
-        },
-        "spo2": round(random.uniform(88, 100), 1),  # %
-        "temperature": round(random.uniform(35.8, 39.5), 1),  # Celsius
-        "respiratoryRate": random.randint(10, 28),  # breaths/min
-        "ecg": create_ecg(heart_rate),
+        "DeviceId": device_id,
+        "RecordedAtUtc": datetime.now(timezone.utc).isoformat(
+            timespec="milliseconds"
+        ).replace("+00:00", "Z"),
+        "HeartRate": random.randint(55, 125),
+        "SystolicBp": systolic,
+        "DiastolicBp": diastolic,
+        "SpO2": random.randint(88, 100),  # Integer to match SQL TINYINT.
+        "TemperatureC": round(random.uniform(35.8, 39.5), 1),
+        "RespiratoryRate": random.randint(10, 28),
+        # Synthetic demonstration labels, not interpreted ECG waveforms.
+        "EcgStatus": random.choices(
+            ["Normal", "Abnormal"], weights=[90, 10], k=1
+        )[0],
     }
 
 
@@ -87,17 +57,33 @@ def parse_args():
     return parser.parse_args()
 
 
-def main():
-    args = parse_args()
-    selected_devices = DEVICES[:args.device_count]
-
-    # Validate all selected devices before opening any connections.
+def validate_connection_strings(selected_devices):
+    """Prevent connecting with a stale device ID from the previous simulator."""
     missing = [
         env_var for _, env_var in selected_devices
         if not os.getenv(env_var, "").strip()
     ]
     if missing:
         raise SystemExit("Missing connection strings in .env: " + ", ".join(missing))
+
+    for device_id, env_var in selected_devices:
+        # Split at the first '=' because shared access keys can end in '='.
+        fields = dict(
+            (part.split("=", 1)[0].strip().lower(), part.split("=", 1)[1].strip())
+            for part in os.environ[env_var].split(";")
+            if "=" in part
+        )
+        if fields.get("deviceid") != device_id:
+            raise SystemExit(
+                f"{env_var} must contain the IoT Hub device connection string "
+                f"for {device_id}."
+            )
+
+
+def main():
+    args = parse_args()
+    selected_devices = DEVICES[:args.device_count]
+    validate_connection_strings(selected_devices)
 
     clients = []
     try:
@@ -109,26 +95,18 @@ def main():
             client.connect()
             print(f"Connected {device_id}.", flush=True)
 
-        # Send one set of vital signs per selected device every ten seconds.
         while True:
             start = time.monotonic()
             for device_id, client in clients:
                 reading = create_reading(device_id)
-                message = Message(json.dumps(reading))
+                payload = json.dumps(reading)
+                message = Message(payload)
                 message.content_type = "application/json"
                 message.content_encoding = "utf-8"
 
                 try:
                     client.send_message(message)
-                    # Keep terminal output readable while transmitting the full waveform.
-                    summary = {
-                        **reading,
-                        "ecg": {
-                            "sampleRateHz": ECG_SAMPLE_RATE,
-                            "sampleCount": len(reading["ecg"]["samples"]),
-                        },
-                    }
-                    print(json.dumps(summary), flush=True)
+                    print(payload, flush=True)
                 except Exception as error:
                     print(f"{device_id}: send failed ({type(error).__name__})", flush=True)
 
